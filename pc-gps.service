@@ -1,0 +1,25 @@
+[Unit]
+Description=Location from nearby Wi-Fi, served as NMEA for geoclue
+Before=geoclue.service
+
+[Service]
+ExecStart=/usr/local/bin/pc-gps daemon --interval 300
+Restart=on-failure
+RestartSec=10
+DynamicUser=yes
+Group=geoclue
+RuntimeDirectory=pc-gps
+RuntimeDirectoryMode=0750
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

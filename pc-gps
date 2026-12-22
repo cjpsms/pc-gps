@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Gives a Linux PC without a GPS receiver a location, from the Wi-Fi around it."""
+import argparse
+import datetime
+import http.server
+import json
+import math
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+SOCKET = "/run/pc-gps/nmea.sock"
+PORT = 4050
+APPLE_URL = "https://gs-loc.apple.com/clls/wloc"
+BEACONDB_URL = "https://api.beacondb.net/v1/geolocate"
+USER_AGENT = "pc-gps/1.0"
+CLUSTER_METRES = 300
+MAX_AGE_MS = 30_000
+
+
+class LookupFailed(Exception):
+    pass
+
+
+# Netlink
+
+NLM_REQUEST, NLM_ACK, NLM_DUMP = 1, 4, 0x300
+CMD_GET_INTERFACE, CMD_GET_SCAN, CMD_TRIGGER_SCAN = 5, 32, 33
+ATTR_IFINDEX, ATTR_IFNAME, ATTR_IFTYPE = 3, 4, 5
+ATTR_SCAN_SSIDS, ATTR_BSS = 45, 47
+BSS_BSSID, BSS_FREQ, BSS_IES, BSS_SIGNAL, BSS_SEEN_MS, BSS_BEACON_IES = 1, 2, 6, 7, 10, 11
+IFTYPE_STATION = 2
+
+
+def parse_attrs(data):
+    out, i = {}, 0
+    while i + 4 <= len(data):
+        length, kind = struct.unpack_from("HH", data, i)
+        if length < 4:
+            break
+        out[kind & 0x3FFF] = data[i + 4:i + length]
+        i += (length + 3) & ~3
+    return out
+
+
+def attr(kind, data):
+    return struct.pack("HH", 4 + len(data), kind) + data + b"\0" * (-len(data) % 4)
+
+
+class Nl80211:
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)
+        self.sock.bind((0, 0))
+        self.sock.settimeout(5)
+        self.seq = 0
+        reply = self.request(16, 3, attr(2, b"nl80211\0"), NLM_ACK)
+        self.family = struct.unpack("H", reply[0][1])[0]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.sock.close()
+
+    def request(self, family, command, body, flags):
+        self.seq += 1
+        payload = struct.pack("BBH", command, 1, 0) + body
+        header = struct.pack("IHHII", 16 + len(payload), family, NLM_REQUEST | flags, self.seq, 0)
+        self.sock.send(header + payload)
+        replies = []
+        while True:
+            data, i = self.sock.recv(1 << 18), 0
+            while i + 16 <= len(data):
+                length, kind, _, seq, _ = struct.unpack_from("IHHII", data, i)
+                if seq == self.seq:
+                    if kind == 3:
+                        return replies
+                    if kind == 2:
+                        error = -struct.unpack_from("i", data, i + 16)[0]
+                        if error:
+                            raise OSError(error, os.strerror(error))
+                        return replies
+                    replies.append(parse_attrs(data[i + 20:i + length]))
+                i += (length + 3) & ~3
+
+    def wifi_interface(self):
+        for item in self.request(self.family, CMD_GET_INTERFACE, b"", NLM_DUMP):
+            if ATTR_IFNAME in item and struct.unpack("I", item[ATTR_IFTYPE])[0] == IFTYPE_STATION:
+                return struct.unpack("I", item[ATTR_IFINDEX])[0]
+        raise LookupFailed("no Wi-Fi interface found")
+
+    def trigger_scan(self, index):
+        wildcard = attr(ATTR_SCAN_SSIDS, attr(1, b""))
+        self.request(self.family, CMD_TRIGGER_SCAN,
+                     attr(ATTR_IFINDEX, struct.pack("I", index)) + wildcard, NLM_ACK)
+
+    def access_points(self, index):
+        body = attr(ATTR_IFINDEX, struct.pack("I", index))
+        for item in self.request(self.family, CMD_GET_SCAN, body, NLM_DUMP):
+            point = read_bss(parse_attrs(item.get(ATTR_BSS, b"")))
+            if point:
+                yield point
+
+
+def read_ssid(elements):
+    i = 0
+    while i + 2 <= len(elements):
+        if elements[i] == 0:
+            return elements[i + 2:i + 2 + elements[i + 1]]
+        i += 2 + elements[i + 1]
+    return b""
+
+
+def read_bss(bss):
+    """Returns (bssid, signal, frequency), or None if the network must not be looked up."""
+    mac = bss.get(BSS_BSSID)
+    if not mac:
+        return None
+    if BSS_SEEN_MS in bss and struct.unpack("I", bss[BSS_SEEN_MS])[0] > MAX_AGE_MS:
+        return None
+    ssid = read_ssid(bss.get(BSS_IES) or bss.get(BSS_BEACON_IES, b""))
+    # _nomap is the owner's opt-out. Locally administered addresses are mostly phone hotspots, which move.
+    if not ssid.strip(b"\0") or ssid.endswith(b"_nomap") or mac[0] & 2:
+        return None
+    level = struct.unpack("i", bss[BSS_SIGNAL])[0] // 100 if BSS_SIGNAL in bss else -90
+    return mac.hex(":"), level, struct.unpack("I", bss[BSS_FREQ])[0]
+
+
+def scan(seconds):
+    """Returns ({bssid: (signal, frequency)}, whether a fresh scan was allowed)."""
+    found, fresh = {}, True
+    with Nl80211() as nl:
+        index = nl.wifi_interface()
+        try:
+            nl.trigger_scan(index)
+        except PermissionError:
+            fresh = False
+        except OSError:
+            pass  # Another program is already scanning, so its results are read instead.
+        # Some Wi-Fi managers flush the kernel's list between bands, so results are collected as they appear.
+        end = time.monotonic() + seconds
+        while True:
+            for mac, level, frequency in nl.access_points(index):
+                found[mac] = (level, frequency)
+            if time.monotonic() >= end:
+                return found, fresh
+            time.sleep(0.2)
+
+
+# Location services
+
+def varint(n):
+    out = b""
+    while n > 127:
+        out += bytes([n & 127 | 128])
+        n >>= 7
+    return out + bytes([n])
+
+
+def field_bytes(number, data):
+    return varint(number << 3 | 2) + varint(len(data)) + data
+
+
+def field_int(number, value):
+    return varint(number << 3) + varint(value)
+
+
+def parse_protobuf(data):
+    out, i = [], 0
+
+    def read():
+        nonlocal i
+        value = shift = 0
+        while True:
+            byte = data[i]
+            i += 1
+            value |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                return value
+
+    while i < len(data):
+        key = read()
+        wire = key & 7
+        if wire == 0:
+            value = read()
+            if value >> 63:
+                value -= 1 << 64
+        elif wire in (1, 2, 5):
+            size = read() if wire == 2 else {1: 8, 5: 4}[wire]
+            value = data[i:i + size]
+            i += size
+        else:
+            raise ValueError("unknown protobuf wire type")
+        out.append((key >> 3, value))
+    return out
+
+
+def post(url, body, content_type):
+    request = urllib.request.Request(
+        url, body, {"Content-Type": content_type, "User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=15) as reply:
+        return reply.read()
+
+
+def apple_request(macs):
+    def text(value):
+        return struct.pack(">H", len(value)) + value
+
+    body = b"".join(field_bytes(2, field_bytes(1, mac.encode())) for mac in macs)
+    body += field_int(3, 0) + field_int(4, 1)
+    return (b"\0\1" + text(b"en_US") + text(b"com.apple.locationd") + text(b"8.1.12B411")
+            + struct.pack(">II", 1, len(body)) + body)
+
+
+def apple_reply(data):
+    """Returns {bssid: (latitude, longitude, accuracy)} for the access points Apple knows."""
+    out = {}
+    for number, value in parse_protobuf(data[10:]):
+        if number != 2:
+            continue
+        item = dict(parse_protobuf(value))
+        place = dict(parse_protobuf(item.get(2, b"")))
+        if 1 not in place or 2 not in place or place[1] < -90 * 10**8:
+            continue
+        # Apple drops leading zeros: 0a:01 comes back as a:1.
+        mac = ":".join(part.zfill(2) for part in item[1].decode().split(":"))
+        out[mac] = (place[1] / 1e8, place[2] / 1e8, max(place.get(3, 100), 1))
+    return out
+
+
+def metres(a, b):
+    y = (a[0] - b[0]) * 111_320
+    x = ((a[1] - b[1] + 180) % 360 - 180) * 111_320 * math.cos(math.radians(a[0]))
+    return math.hypot(x, y)
+
+
+def combine(points):
+    """Weighted centre of the largest group that agrees. points: [(signal, lat, lon, accuracy)]"""
+    groups = [[p for p in points if metres(q[1:3], p[1:3]) <= CLUSTER_METRES] for q in points]
+    best = max(groups, key=len, default=[])
+    if len(best) < 2:
+        raise LookupFailed("fewer than 2 access points agree on a place")
+    weights = [10 ** (p[0] / 20) for p in best]
+    total = sum(weights)
+    lat, lon, accuracy = (sum(w * p[i] for w, p in zip(weights, best)) / total for i in (1, 2, 3))
+    return lat, lon, accuracy
+
+
+def ask_apple(found):
+    known = apple_reply(post(APPLE_URL, apple_request(found), "application/x-www-form-urlencoded"))
+    return combine([(found[mac][0], *place) for mac, place in known.items() if mac in found])
+
+
+def ask_beacondb(found):
+    points = [{"macAddress": mac, "signalStrength": level, "frequency": frequency}
+              for mac, (level, frequency) in found.items()]
+    body = {"considerIp": False, "fallbacks": {"ipf": False, "lacf": False}, "wifiAccessPoints": points}
+    reply = json.loads(post(BEACONDB_URL, json.dumps(body).encode(), "application/json"))
+    if "fallback" in reply:
+        raise LookupFailed("only an IP-based guess was available")
+    return reply["location"]["lat"], reply["location"]["lng"], reply["accuracy"]
+
+
+SERVICES = {"apple": ask_apple, "beacondb": ask_beacondb}
+
+
+def locate(seconds, services):
+    found, fresh = scan(seconds)
+    if len(found) < 2:
+        raise LookupFailed(f"only {len(found)} usable access points in range")
+    reasons = []
+    for name in services:
+        try:
+            return (*SERVICES[name](found), name, len(found), fresh)
+        except urllib.error.HTTPError as error:
+            reasons.append(f"{name}: HTTP {error.code}")
+        except (LookupFailed, OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            reasons.append(f"{name}: {error}")
+    raise LookupFailed("; ".join(reasons))
+
+
+# NMEA
+
+def hdop(accuracy):
+    # geoclue turns HDOP back into fixed steps: up to 10 is 50 m, up to 20 is 100 m, above that 300 m.
+    return 8.0 if accuracy <= 50 else 15.0 if accuracy <= 100 else 25.0
+
+
+def gga(lat, lon, accuracy, when):
+    def angle(value, width):
+        # Rounded as a whole first, so that 59.99999 minutes never prints as 60.
+        units = round(abs(value) * 60 * 10_000)
+        return f"{units // 600_000:0{width}d}{units % 600_000 / 10_000:07.4f}"
+
+    clock = datetime.datetime.fromtimestamp(when, datetime.timezone.utc).strftime("%H%M%S.%f")[:9]
+    body = (f"GPGGA,{clock},{angle(lat, 2)},{'N' if lat >= 0 else 'S'},"
+            f"{angle(lon, 3)},{'E' if lon >= 0 else 'W'},1,04,{hdop(accuracy):.1f},,M,,M,,")
+    checksum = 0
+    for byte in body.encode():
+        checksum ^= byte
+    return f"${body}*{checksum:02X}\r\n".encode()
+
+
+class Server:
+    """Hands the newest fix to every program connected to the socket."""
+
+    def __init__(self, path, max_age):
+        self.max_age = max_age
+        self.lock = threading.Lock()
+        self.clients = []
+        self.place, self.fixed_at = None, 0
+        if os.path.exists(path):
+            os.unlink(path)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(path)
+        os.chmod(path, 0o660)
+        self.sock.listen()
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def fresh(self):
+        return self.place and time.clock_gettime(time.CLOCK_BOOTTIME) - self.fixed_at < self.max_age
+
+    def coarse(self):
+        """The position rounded to about 1 km, or None when there is no recent fix."""
+        with self.lock:
+            return tuple(round(value, 2) for value in self.place[:2]) if self.fresh() else None
+
+    def accept(self):
+        while True:
+            client, _ = self.sock.accept()
+            client.settimeout(2)
+            with self.lock:
+                self.clients.append(client)
+                if self.fresh():
+                    self.send([client])
+
+    def send(self, clients):
+        # Stamped with the current time because geoclue ignores a sentence identical to the last one,
+        # which would leave a program that starts between two checks without a position.
+        sentence = gga(*self.place, time.time())
+        for client in list(clients):
+            try:
+                client.sendall(sentence)
+            except OSError:
+                client.close()
+                self.clients.remove(client)
+
+    def publish(self, lat, lon, accuracy):
+        with self.lock:
+            self.place = (lat, lon, accuracy)
+            self.fixed_at = time.clock_gettime(time.CLOCK_BOOTTIME)
+            self.send(self.clients)
+
+    def drop_closed(self):
+        with self.lock:
+            for client in select.select(self.clients, [], [], 0)[0]:
+                try:
+                    alive = client.recv(4096)
+                except OSError:
+                    alive = b""
+                if not alive:
+                    client.close()
+                    self.clients.remove(client)
+
+
+def serve_coarse(server, port):
+    """Answers geoclue's IP lookups, which apps that ask for a rough position get instead of NMEA."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            # The Host check stops websites from reaching this through DNS rebinding.
+            local = self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+            place = server.coarse() if local and self.path == "/v1/geolocate" else None
+            if place:
+                status, reply = 200, {"location": {"lat": place[0], "lng": place[1]}, "accuracy": 1000}
+            else:
+                status, reply = 404, {"error": {"code": 404, "message": "Not found"}}
+            body = json.dumps(reply).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    return web
+
+
+def wait(seconds, server):
+    """Sleeps, but returns early when the computer has just woken from suspend."""
+    def suspended():
+        return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+    before, end = suspended(), time.monotonic() + seconds
+    while time.monotonic() < end:
+        time.sleep(min(5, max(0, end - time.monotonic())))
+        server.drop_closed()
+        if suspended() - before > 10:
+            time.sleep(5)  # Wi-Fi needs a moment to reconnect.
+            return
+
+
+def daemon(args):
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    server = Server(args.socket, args.interval * 3)
+    serve_coarse(server, args.port)
+    failures = 0
+    while True:
+        try:
+            lat, lon, accuracy, service, count, _ = locate(args.scan, args.services)
+            server.publish(lat, lon, accuracy)
+            failures = 0
+            # The journal is readable by other users, so coordinates stay out of it.
+            print(f"fix from {service}, {count} access points, about {accuracy:.0f} m", flush=True)
+        except (LookupFailed, OSError) as error:
+            failures += 1
+            print(f"no fix: {error}", flush=True)
+        retry = min(args.interval, 15 * 2 ** min(failures, 10))
+        wait(retry if failures else args.interval, server)
+
+
+def now(args):
+    try:
+        lat, lon, accuracy, service, count, fresh = locate(args.scan, args.services)
+    except (LookupFailed, OSError) as error:
+        sys.exit(f"no fix: {error}" + ("" if os.geteuid() == 0 else " (try with sudo for a fresh scan)"))
+    if args.json:
+        print(json.dumps({"latitude": round(lat, 6), "longitude": round(lon, 6),
+                          "accuracy": round(accuracy), "source": service, "access_points": count}))
+        return
+    print(f"{lat:.5f}, {lon:.5f} (about {accuracy:.0f} m)")
+    print(f"{count} access points, answered by {service}")
+    if not fresh:
+        print("used the last scan; run with sudo for a fresh one", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="pc-gps", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    one = commands.add_parser("now", help="find the position once and print it")
+    one.add_argument("--json", action="store_true")
+    many = commands.add_parser("daemon", help="keep the position up to date and serve it as NMEA")
+    many.add_argument("--interval", type=int, default=300, help="seconds between checks (default 300)")
+    many.add_argument("--socket", default=SOCKET)
+    many.add_argument("--port", type=int, default=PORT, help=f"local port for rough positions (default {PORT})")
+    for sub, seconds in ((one, 3), (many, 6)):
+        sub.add_argument("--scan", type=float, default=seconds, help="seconds to listen for Wi-Fi")
+        sub.add_argument("--services", type=lambda v: v.split(","), default=["apple", "beacondb"],
+                         help="comma separated, in order (default apple,beacondb)")
+    args = parser.parse_args()
+    unknown = set(args.services) - set(SERVICES)
+    if unknown:
+        parser.error(f"unknown service: {', '.join(sorted(unknown))}")
+    if args.command == "daemon" and args.interval < 30:
+        parser.error("--interval must be at least 30")
+    (daemon if args.command == "daemon" else now)(args)
+
+
+if __name__ == "__main__":
+    main()
